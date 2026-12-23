@@ -7,6 +7,12 @@ app.setPath('userData',path.join(base,'userdata'));app.setPath('temp',path.join(
 fs.writeFileSync(path.join(base,'userdata/config.json'),JSON.stringify({libraries:[],settings:{updates:{checkOnStart:false},ai:{enabled:false},capture:{enabled:false},globalHotkey:{enabled:false},autoImport:{enabled:false,folders:[]}}}));
 fs.writeFileSync(path.join(base,'library/metadata.json'),JSON.stringify({folders:[],smartFolders:[],tagsGroups:[],quickAccess:[]}));
 fs.writeFileSync(path.join(base,'library/images/ABC.info/媒体.mp4'),'0123456789');
+fs.writeFileSync(path.join(base,'library/images/ABC.info/metadata.json'),JSON.stringify({id:'ABC',name:'媒体',tags:['绘画'],ext:'mp4'}));
+const {PNG}=require('pngjs');
+const large=new PNG({width:640,height:640});
+require('node:crypto').randomFillSync(large.data);
+fs.writeFileSync(path.join(base,'library/images/ABC.info/thumbnail.png'),PNG.sync.write(large));
+require('electron').dialog.showSaveDialog=async()=>({filePath:path.join(base,'out.json')});
 let first=true;
 const timer=setTimeout(()=>{console.error('UI timeout');app.exit(1)},30000);
 app.on('browser-window-created',(_e,win)=>{
@@ -15,6 +21,8 @@ app.on('browser-window-created',(_e,win)=>{
   await new Promise(r=>setTimeout(r,1000));win.setSize(1000,650);
   const result=await win.webContents.executeJavaScript(`(async()=>{
    await window.pigeon.library.open(${JSON.stringify(path.join(base,'library'))});
+   const assets=await window.pigeon.items.list();
+   const pack=await window.pigeon.previewMobile(${JSON.stringify(path.join(base,'library'))},['ABC']);
    const url='pigeon://item/ABC/'+encodeURIComponent('媒体.mp4');
    const tail=await fetch(url,{headers:{Range:'bytes=-3'}}),tailText=await tail.text();
    const bad=await fetch(url,{headers:{Range:'bytes=10-'}});
@@ -25,8 +33,10 @@ app.on('browser-window-created',(_e,win)=>{
    rows[1].dispatchEvent(new MouseEvent('mouseenter'));
    const sub=document.querySelector('.submenu').getBoundingClientRect(),parent=menu.getBoundingClientRect();
    rows[0].dispatchEvent(new MouseEvent('mouseenter'));
-   return {suffix:tail.status===206&&tailText==='789',invalid:bad.status===416&&bad.headers.get('Content-Range')==='bytes */10',escape:escape.status===403,arrows:arrows===1,submenuLeft:sub.right<=parent.left&&sub.left>=0,staleRemoved:!document.querySelector('.submenu')};
-  })()`);
+   return {rust:assets.length===1&&assets[0].name==='媒体',preview:pack.count===1&&pack.missing===0,suffix:tail.status===206&&tailText==='789',invalid:bad.status===416&&bad.headers.get('Content-Range')==='bytes */10',escape:escape.status===403,arrows:arrows===1,submenuLeft:sub.right<=parent.left&&sub.left>=0,staleRemoved:!document.querySelector('.submenu')};
+  })().catch(err=>({failure:String(err),stack:err.stack}))`);
+  const exported=JSON.parse(fs.readFileSync(path.join(base,'out.json'),'utf8'));
+  result.shrink=PNG.sync.read(Buffer.from(exported.items[0].thumb,'base64')).width===256;
   console.log('REVIEW_UI',JSON.stringify(result));
   if(Object.values(result).some(v=>v!==true))throw Error('UI/protocol regression');
   clearTimeout(timer);app.exit(0);

@@ -593,3 +593,12 @@ body.wallpaper-on #welcome { background: rgba(31, 32, 35, .82); }
 .shortcut-settings > summary .set-note { margin-left: 12px; font-weight: normal; }
 .shortcut-settings[open] > summary { margin-bottom: 12px; }
 .shortcut-settings[open] > summary .set-note { display: none; }
+.url-options{display:flex;align-items:center;justify-content:space-between;font-size:12px}
+.url-options label{display:flex;gap:6px;align-items:center}
+.url-options button{padding:4px 10px;border-radius:6px;background:var(--bg-active);color:var(--text);margin-left:5px}
+.url-options button:hover{color:var(--accent)}
+.url-cell.saved{opacity:.55;pointer-events:none}
+.url-cell.saved:after{content:'已保存';position:absolute;inset:auto 4px 4px;background:#124a37;color:white;font-size:12px;padding:4px}
+.url-cell.failed{outline-color:#f37559}
+#url-status{color:var(--text);max-height:54px;overflow:auto;overflow-wrap:anywhere}
+#url-tools[hidden],#url-photos[hidden]{display:none}

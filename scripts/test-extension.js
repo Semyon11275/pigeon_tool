@@ -212,14 +212,14 @@ async function testPopup() {
   }
   const els = {};
   for (const id of ['conn', 'btn-gear', 'view-settings', 'view-main', 'inp-token', 'inp-port', 'btn-save-cfg',
-    'cfg-msg', 'page-info', 'size-filter', 'sel-all', 'pick-count', 'grid', 'no-img', 'folder', 'tags', 'btn-save', 'result']) {
+    'cfg-msg', 'page-info', 'size-filter', 'sel-all', 'pick-count', 'grid', 'no-img', 'folder', 'tags', 'btn-save', 'result', 'find', 'include-hidden', 'include-row']) {
     els[id] = mkEl(id);
   }
   els['size-filter'].value = '0'; // 全部尺寸
   let domReady = null;
   const documentStub = {
     title: '测试页',
-    addEventListener: (_ev, cb) => { domReady = cb; },
+    addEventListener: (ev, cb) => { if(ev==='DOMContentLoaded')domReady = cb; },
     querySelector: (s) => els[s.replace('#', '')] || null,
     getElementById: (id) => els[id] || null,
     querySelectorAll: (sel) => {
@@ -302,6 +302,11 @@ async function testPopup() {
   bgChrome.tabs.sendMessage = async () => ({ pageUrl: 'https://page.example/p', title: '示例', skippedInline: 0, items: Array.from({ length: 61 }, (_, i) => ({ srcUrl: `https://cdn.example/${i}.png`, w: 800, h: 600 })) });
   await domReady();
   check('扫描到 61 张候选并全选', els.grid.children.length === 61 && els['btn-save'].textContent.includes('61'));
+  els.find.value='/12.png'; els.find.oninput();
+  check('筛选默认只保存命中的一张',els['btn-save'].textContent.includes('（1）'));
+  els['include-hidden'].checked=true; els['include-hidden'].onchange();
+  check('手动包含隐藏项可恢复全部',els['btn-save'].textContent.includes('（61）'));
+  els.find.value=''; els.find.oninput();
   // —— 发起收藏后「关闭弹窗」：不持有 popup 的任何引用/回调，任务在 background 继续 ——
   const done = ctx.__popup.doSave(); // 不 await：模拟用户立刻关闭弹窗
   let st = null;

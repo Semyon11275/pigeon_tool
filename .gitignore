@@ -22,3 +22,7 @@ models/
 _newapp.asar
 _newapp.asar.unpacked/
 dist/
+
+.local/
+core/target/
+mobile/android/app/src/main/jniLibs/

@@ -64,6 +64,7 @@ async function collect() {
   const data = r.data;
   sourceTabId = data.tabId || sourceTabId;
   const first = pageIdentity !== data.pageUrl;
+  if(first)optional('#include-hidden',el=>{el.checked=false;});
   if (first) { model = new PigeonExt.Selection(); pageIdentity = data.pageUrl; }
   const autoNew = first || !!$('#auto-new')?.checked;
   model.merge((data.items || []).map(it => ({ ...it, pageUrl: it.pageUrl || data.pageUrl })), false);
@@ -90,6 +91,8 @@ async function collect() {
 }
 
 function passSizeFilter(it) {
+  const query = $('#find')?.value.trim().toLowerCase();
+  if(query && ![it.alt,it.srcUrl].some(value=>String(value||'').toLowerCase().includes(query)))return false;
   if ($('#scope')?.value === 'project' && !it.project) return false;
   const format = $('#format-filter')?.value || '';
   if (format) {
@@ -107,11 +110,12 @@ function passSizeFilter(it) {
 
 function renderGrid() {
   const grid = $('#grid');
+  const scroll=grid.scrollTop;
   grid.innerHTML = '';
   const shown = candidates.filter(passSizeFilter);
   $('#no-img').classList.toggle('hidden', shown.length > 0);
   if (!shown.length && candidates.length) {
-    $('#no-img').textContent = '当前尺寸筛选下没有候选，试试放宽尺寸条件';
+    $('#no-img').textContent = '没有匹配的图片，请调整搜索或筛选条件';
   } else {
     $('#no-img').textContent = '这个页面上没有发现可收藏的图片';
   }
@@ -138,7 +142,9 @@ function renderGrid() {
       picker.onchange=e=>{e.stopPropagation();const v=it.variants[+picker.value];Object.assign(it,v,{id:it.id,manualVariant:true});persistPicks();renderGrid();};
       cell.appendChild(picker);
     }
-    cell.title = it.srcUrl;
+    cell.title = '点击选择，双击预览 · '+it.srcUrl;
+    cell.tabIndex=0;
+    cell.onkeydown=e=>{if(e.target===cell && (e.key===' '||e.key==='Enter')){e.preventDefault();cell.click();}};
     cell.onclick = () => { model.toggle(it.id); cell.classList.toggle('sel', model.picks.has(it.id)); persistPicks(); syncSelAll(); updateBtn(); };
     cell.ondblclick = () => {
       const preview = $('#image-preview');
@@ -146,11 +152,16 @@ function renderGrid() {
     };
     grid.appendChild(cell);
   }
+  grid.scrollTop=scroll;
   syncSelAll();
   updateBtn();
 }
 
-function selected() { return { items: model.selected() }; }
+let saving=false;
+function selected() {
+  const picks=model.selected();
+  return {items: $('#include-hidden')?.checked ? picks : picks.filter(passSizeFilter)};
+}
 function syncSelAll() {
   const shown = visibleCandidates();
   const count = shown.filter(it => model.picks.has(it.id)).length;
@@ -161,8 +172,11 @@ function updateBtn() {
   const n = model.selected().length;
   const shown = visibleCandidates();
   const hidden = n - shown.filter(it => model.picks.has(it.id)).length;
-  $('#btn-save').disabled = n === 0;
-  $('#btn-save').textContent = n ? '收藏到 Pigeon（' + n + '）' : '收藏到 Pigeon';
+  optional('#include-row',el=>{el.hidden=hidden===0;});
+  if(!hidden)optional('#include-hidden',el=>{el.checked=false;});
+  const count=selected().items.length;
+  $('#btn-save').disabled = saving || count === 0;
+  $('#btn-save').textContent = count ? '收藏到 Pigeon（' + count + '）' : '收藏到 Pigeon';
   $('#pick-count').textContent = '已选 ' + n + ' · 隐藏 ' + hidden + ' · 显示 ' + shown.length;
 }
 async function setWatch(enabled) {
@@ -176,6 +190,12 @@ async function setWatch(enabled) {
 
 // ---- 收藏（任务在后台 Service Worker 执行：弹窗关闭不中断，重开可看进度/结果） ----
 async function doSave() {
+  if(saving)return;
+  saving=true;
+  try{await saveSelection();}
+  finally{saving=false;updateBtn();}
+}
+async function saveSelection() {
   const { items } = selected();
   if (!items.length) return;
   const btn = $('#btn-save');
@@ -203,7 +223,8 @@ async function doSave() {
     await new Promise(r => setTimeout(r, 400));
     const s = await send({ type: 'TASK_STATUS' });
     const st = s && s.ok && s.data;
-    if (!st) break;
+    if (!st) {result.textContent='无法读取收藏进度，请重新打开采集窗口核对结果';break;}
+    if(st.pageUrl && st.pageUrl!==pageIdentity){result.textContent='原页面的收藏仍在后台处理';break;}
     if (st.status === 'running') {
       result.textContent = `收藏中（${st.done}/${st.total}）...` + (st.library ? ` →「${st.library}」` : '');
       continue;
@@ -224,12 +245,14 @@ function renderTaskSummary(st) {
   optional('#retry-failed', el => { el.hidden = !fails.length && !st.aborted; el.onclick=()=>{
     model.picks.clear();
     const succeeded=new Set((st.results || []).filter(x=>x.ok).map(x=>x.srcUrl));
-    const retry=st.aborted ? candidates.filter(it=>!succeeded.has(it.srcUrl)) : candidates.filter(it=>fails.some(f=>f.srcUrl===it.srcUrl));
+    const submitted=new Set(st.submitted||[]);
+    const retry=st.aborted ? candidates.filter(it=>submitted.has(it.srcUrl)&&!succeeded.has(it.srcUrl)) : candidates.filter(it=>fails.some(f=>f.srcUrl===it.srcUrl));
     retry.forEach(it=>model.picks.add(it.id));
+    if(!retry.length)result.textContent='当前页找不到待重试项，请返回原页面重新扫描';
     persistPicks();renderGrid();
   }; });
-  if (fails.length) {
-    txt += '\n失败原因（最多显示 3 条）：\n' + fails.slice(0, 3).map(f => `· ${f.error}\n  ${f.srcUrl.slice(0, 70)}`).join('\n');
+  if (fails.length || st.aborted) {
+    if(fails.length)txt += '\n失败原因（最多显示 3 条）：\n' + fails.slice(0, 3).map(f => `· ${f.error}\n  ${f.srcUrl.slice(0, 70)}`).join('\n');
     result.className = 'msg err';
   } else {
     result.className = 'msg ok';
@@ -240,6 +263,7 @@ async function showRunningTaskIfAny() {
   try {
     const s = await send({ type: 'TASK_STATUS' });
     const st = s && s.ok && s.data;
+    if(st?.pageUrl && st.pageUrl!==pageIdentity)return;
     if (st && st.status === 'running') {
       $('#page-info').textContent = `后台收藏进行中（${st.done}/${st.total}）——关闭弹窗不影响，稍后回来查看结果`;
     } else if (st && (st.status === 'done' || st.status === 'aborted') && Date.now() - (st.at || 0) < 10 * 60e3) {
@@ -275,15 +299,38 @@ async function saveCfg() {
 
 // ---- 启动 ----
 document.addEventListener('DOMContentLoaded', async () => {
+  optional('#page-actions',row=>{
+    row.hidden=!!sourceTabId;
+    async function action(type){
+      if(saving||!sourceTabId)return;
+      const tags=$('#tags').value.split(/[,，]/).map(t=>t.trim()).filter(Boolean).slice(0,10);
+      const result=await send({type,folderId:$('#folder').value,tags,tabId:sourceTabId});
+      if(result?.ok)window.close();
+      else $('#result').textContent=result?.error||'启动失败';
+    }
+    $('#page-all').onclick=()=>action('PAGE_ALL');
+    $('#region').onclick=()=>action('REGION');
+  });
   $('#btn-gear').onclick = () => openSettings();
+  optional('#btn-return',el=>{el.onclick=()=>{
+    $('#view-settings').classList.add('hidden');
+    $('#view-main').classList.remove('hidden');
+    if(!candidates.length)collect();
+  };});
+  optional('#find',el=>{el.oninput=()=>{ $('#include-hidden').checked=false;renderGrid(); };});
+  optional('#include-hidden',el=>{el.onchange=updateBtn;});
+  document.addEventListener('keydown',e=>{
+    if($('#view-main').classList.contains('hidden') || $('#preview-dialog')?.open)return;
+    if((e.ctrlKey||e.metaKey) && e.key==='Enter' && !e.isComposing && !$('#btn-save').disabled){e.preventDefault();doSave();}
+  });
   $('#btn-save-cfg').onclick = saveCfg;
   $('#sel-all').onchange = () => { model.selectVisible(visibleCandidates(), $('#sel-all').checked); persistPicks(); renderGrid(); };
-  $('#size-filter').onchange = () => { renderGrid(); chrome.storage.local.set({ captureFilters: { size: $('#size-filter').value, scope: $('#scope')?.value, format: $('#format-filter')?.value, ratio: $('#ratio-filter')?.value } }); };
+  $('#size-filter').onchange = () => { optional('#include-hidden',box=>{box.checked=false;}); renderGrid(); chrome.storage.local.set({ captureFilters: { size: $('#size-filter').value, scope: $('#scope')?.value, format: $('#format-filter')?.value, ratio: $('#ratio-filter')?.value } }); };
   $('#btn-save').onclick = doSave;
   optional('#btn-window', el => { if(sourceTabId) el.hidden=true; el.onclick = async () => { const r = await send({ type: 'OPEN_COLLECTOR' }); if (!r?.ok) $('#page-info').textContent = r?.error || '打开失败'; }; });
   optional('#btn-rescan', el => { el.onclick = collect; });
   optional('#watch', el => { el.onchange = () => setWatch(el.checked); });
-  for (const id of ['#scope', '#format-filter', '#ratio-filter', '#unknown-only']) optional(id, el => { el.onchange = () => { renderGrid(); chrome.storage.local.set({ captureFilters: { size: $('#size-filter').value, scope: $('#scope')?.value, format: $('#format-filter')?.value, ratio: $('#ratio-filter')?.value } }); }; });
+  for (const id of ['#scope', '#format-filter', '#ratio-filter', '#unknown-only']) optional(id, el => { el.onchange = () => { optional('#include-hidden',box=>{box.checked=false;}); renderGrid(); chrome.storage.local.set({ captureFilters: { size: $('#size-filter').value, scope: $('#scope')?.value, format: $('#format-filter')?.value, ratio: $('#ratio-filter')?.value } }); }; });
   optional('#btn-clear', el => { el.onclick = () => { model.picks.clear(); persistPicks(); renderGrid(); }; });
   optional('#preview-close', el => { el.onclick = () => { $('#preview-dialog').close(); $('#image-preview').src = ''; }; });
   const prefs = await chrome.storage.local.get(['collectionSelection', 'captureFilters', 'tags']);

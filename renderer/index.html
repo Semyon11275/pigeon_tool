@@ -95,6 +95,7 @@
           <button class="st-btn" id="btn-gray" title="灰度模式">
             <svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M8 2.5v11A5.5 5.5 0 008 2.5z" fill="currentColor"/></svg>
           </button>
+          <button class="st-btn-settings" id="btn-mobile" title="导出选中素材的缩略图、名称和标签，最多 500 项">手机预览包</button>
           <span id="status-count"></span>
           <span id="status-sel"></span>
           <span id="status-undo"></span>
@@ -141,6 +142,14 @@
           <button id="url-fetch">获取</button>
         </div>
         <div class="url-status" id="url-status">提示：也可以直接把网页里的图片拖进窗口，或 Ctrl+V 粘贴链接</div>
+        <div class="url-options">
+          <label><input type="checkbox" id="url-deep"> 深度扫描</label>
+          <span id="url-tools" hidden>
+            <button id="url-photos" hidden>仅选作品</button>
+            <button id="url-save-all" title="保存当前扫描到的所有图片，包括网页图标">一键导入全部</button><button id="url-all">全选</button>
+            <button id="url-none">清空选择</button>
+          </span>
+        </div>
         <div class="url-grid" id="url-grid"></div>
         <div class="modal-btns">
           <button id="url-cancel">取消</button>

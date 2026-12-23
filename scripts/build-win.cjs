@@ -37,6 +37,7 @@ const rcedit = require('rcedit');
   await asar.createPackageWithOptions(stage, path.join(dist, 'resources/app.asar'), {unpackDir: 'node_modules/onnxruntime-node'});
   const embedded = JSON.parse(asar.extractFile(path.join(dist, 'resources/app.asar'), 'package.json').toString());
   if (embedded.version !== pkg.version) throw new Error('Embedded version mismatch');
+  await fs.copyFile(path.join(repo,'core/target/release/pigeon-core.exe'),path.join(dist,'resources/pigeon-core.exe'));
   await fs.copy(path.join(repo, 'extension'), path.join(dist, 'extension'));
   await fs.writeJson(path.join(output, 'build-info.json'), {version: pkg.version, electron: require('electron/package.json').version, dist}, {spaces: 2});
   console.log('BUILD_OK', pkg.version, dist);

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Pigeon 素材收集",
-  "version": "0.2.0",
+  "version": "0.4.0",
   "description": "网页图片批量采集：持续检测、作品筛选、稳定选择与浏览器下载。",
   "minimum_chrome_version": "110",
   "permissions": [

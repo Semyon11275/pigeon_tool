@@ -96,6 +96,7 @@ async function runSaveTask({ items, folderId, tags, browserDownload, tabId }) {
   taskRunning = true;
   const st = {
     status: 'running', done: 0, total: items.length,
+    submitted: items.map(it=>it.srcUrl), pageUrl: items[0].pageUrl || '',
     saved: 0, skipped: 0, failed: 0, results: [],
     taskId: null, library: '', aborted: null, at: Date.now(),
   };
@@ -152,11 +153,111 @@ async function runSaveTask({ items, folderId, tags, browserDownload, tabId }) {
   return { ok: !st.aborted };
 }
 
+// Only runs in response to the extension button. The selection disappears before capture.
+async function chooseRegion(){
+  return new Promise(resolve=>{
+    const overlay=document.createElement('div');
+    const box=document.createElement('div');
+    overlay.style.cssText='position:fixed;inset:0;z-index:2147483647;cursor:crosshair;background:#15204033;touch-action:none;user-select:none';
+    box.style.cssText='position:absolute;border:2px solid white;outline:1px solid #337aff;pointer-events:none;color:white;background:#1a315e;font:14px sans-serif;padding:8px;left:20px;top:20px';
+    box.textContent='框选图片或视频当前画面 · Esc 取消';
+    overlay.append(box);document.documentElement.append(overlay);
+    let start,done=false;
+    const cancel=()=>finish(null);
+    const esc=e=>{if(e.key==='Escape'){e.preventDefault();cancel();}};
+    const timer=setTimeout(cancel,30000);
+    function finish(rect){
+      if(done)return;
+      done=true;clearTimeout(timer);overlay.remove();
+      window.removeEventListener('keydown',esc,true);
+      window.removeEventListener('blur',cancel);
+      setTimeout(()=>resolve(rect),100);
+    }
+    window.addEventListener('keydown',esc,true);
+    window.addEventListener('blur',cancel);
+    overlay.onpointerdown=e=>{
+      if(e.button!==0)return cancel();
+      e.preventDefault();overlay.setPointerCapture(e.pointerId);
+      start=[e.clientX,e.clientY];box.textContent='';box.style.background='transparent';box.style.padding='0';
+    };
+    function bounds(e){
+      const x=Math.max(0,Math.min(innerWidth,e.clientX)),y=Math.max(0,Math.min(innerHeight,e.clientY));
+      return {x:Math.min(start[0],x),y:Math.min(start[1],y),w:Math.abs(start[0]-x),h:Math.abs(start[1]-y),vw:innerWidth,vh:innerHeight};
+    }
+    overlay.onpointermove=e=>{
+      if(!start)return;
+      const r=bounds(e);
+      Object.assign(box.style,{left:r.x+'px',top:r.y+'px',width:r.w+'px',height:r.h+'px'});
+    };
+    overlay.onpointerup=e=>{
+      if(!start)return;
+      const r=bounds(e);
+      finish(r.w>=5&&r.h>=5?r:null);
+    };
+    overlay.onpointercancel=cancel;
+  });
+}
+async function captureRegion(tab,opts){
+  const reservation=await pigeonFetch('/tasks',{method:'POST',body:JSON.stringify(opts)});
+  const [selection]=await chrome.scripting.executeScript({target:{tabId:tab.id},func:chooseRegion});
+  const r=selection?.result;
+  if(!r)return;
+  async function stillActive(){
+    const [active]=await chrome.tabs.query({active:true,windowId:tab.windowId});
+    if(active?.id!==tab.id || active.url!==tab.url)throw Error('网页已切换，截图已取消');
+  }
+  await stillActive();
+  const screen=await chrome.tabs.captureVisibleTab(tab.windowId,{format:'png'});
+  await stillActive();
+  const bitmap=await createImageBitmap(await (await fetch(screen)).blob());
+  const sx=bitmap.width/r.vw, sy=bitmap.height/r.vh;
+  const width=Math.round(r.w*sx),height=Math.round(r.h*sy);
+  const canvas=new OffscreenCanvas(width,height);
+  canvas.getContext('2d').drawImage(bitmap,Math.round(r.x*sx),Math.round(r.y*sy),width,height,0,0,width,height);
+  bitmap.close();
+  const png=await canvas.convertToBlob({type:'image/png'});
+  if(png.size>12*1024*1024)throw Error('选区超过 12 MiB，请缩小范围');
+  const bytes=new Uint8Array(await png.arrayBuffer());
+  let raw='';
+  for(let i=0;i<bytes.length;i+=16384)raw+=String.fromCharCode(...bytes.subarray(i,i+16384));
+  const srcUrl=tab.url.split('#')[0]+'#pigeon-screenshot-'+Date.now();
+  const result=await saveItems([{srcUrl,pageUrl:tab.url,name:'网页截图 '+Date.now(),mime:'image/png',data:btoa(raw)}],{...opts,taskId:reservation.taskId});
+  if(!result.results?.[0]?.ok)throw Error(result.results?.[0]?.error||'未能写入资料库');
+  notify('截图已保存',width+' × '+height+' · '+result.library);
+}
+async function savePage(tab,opts){
+  await chrome.scripting.executeScript({target:{tabId:tab.id},files:['content.js']});
+  const result=await chrome.tabs.sendMessage(tab.id,{type:'PIGEON_SCROLL_ALL'});
+  if(!result?.ok)throw Error(result?.error||'无法扫描页面');
+  const unique=new Map();
+  for(const it of result.items){
+    const key=it.assetId||it.srcUrl;
+    const old=unique.get(key);
+    if(!old || (it.w||0)*(it.h||0)>(old.w||0)*(old.h||0))unique.set(key,it);
+  }
+  if(!unique.size)throw Error('没有可下载图片，试试框选截图');
+  await runSaveTask({...opts,tabId:tab.id,items:[...unique.values()].map(it=>({srcUrl:it.srcUrl,pageUrl:it.pageUrl||tab.url,name:it.alt||''}))});
+}
+let pageRunning=false;
+async function startPageAction(msg){
+  const [tab]=await chrome.tabs.query({active:true,currentWindow:true});
+  if(!tab || !/^https?:\/\//i.test(tab.url||'') || tab.id!==msg.tabId)throw Error('请从目标网页的工具栏打开插件');
+  const opts={folderId:msg.folderId||'',tags:msg.tags||[]};
+  if(msg.type==='REGION')await captureRegion(tab,opts);
+  else await savePage(tab,opts);
+}
+
 // ---- 弹出窗消息路由（所有网络请求集中在后台，弹出窗随时可关） ----
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   (async () => {
     try {
       if (_sender?.tab && !(typeof chrome.runtime.getURL === 'function' && (_sender.url || '').startsWith(chrome.runtime.getURL('')))) throw new Error('网页内容脚本不能调用桌面写入接口');
+      if(['REGION','PAGE_ALL'].includes(msg.type)){
+        if(pageRunning||taskRunning)throw Error('上一任务仍在进行');
+        pageRunning=true;
+        startPageAction(msg).catch(e=>notify('未完成采集',e.message)).finally(()=>{pageRunning=false;});
+        sendResponse({ok:true});return;
+      }
       if (msg.type === 'PING') {
         sendResponse({ ok: true, data: await pigeonFetch('/ping') });
       } else if (msg.type === 'FOLDERS') {
@@ -165,7 +266,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         sendResponse({ ok: true, data: await saveItems(msg.items, { folderId: msg.folderId, tags: msg.tags, taskId: msg.taskId }) });
       } else if (msg.type === 'SAVE_TASK') {
         // 弹窗发起的整次收藏（任务在后台执行，弹窗关闭不中断）
-        if(taskRunning) { sendResponse({ok:false,error:'已有收藏任务正在运行'}); return; }
+        if(taskRunning||pageRunning) { sendResponse({ok:false,error:'已有收藏任务正在运行'}); return; }
         if(!Array.isArray(msg.items) || !msg.items.length || msg.items.length>2000) { sendResponse({ok:false,error:'请选择 1–2000 张图片'}); return; }
         runSaveTask(msg).catch(e=>notify('收藏失败',e.message));
         sendResponse({ok:true});
@@ -195,7 +296,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           try {
             await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['content.js'] });
             const res = await chrome.tabs.sendMessage(tab.id, { type: 'PIGEON_COLLECT' });
-            sendResponse({ ok: true, data: res });
+            sendResponse({ ok: true, data: { ...res,tabId:tab.id } });
           } catch (e2) {
             throw new Error('无法读取该页面（浏览器内置页面或商店页等受限制页面）');
           }

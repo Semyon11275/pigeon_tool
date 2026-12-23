@@ -1332,7 +1332,12 @@ async function doImport(paths) {
 
 // 导入后处理：生成缩略图 + 调色板 + 尺寸
 function postProcess(items) {
-  for (const item of items) setTimeout(() => processItem(item), 50);
+  const root=state.root;
+  let index=0;
+  async function next(){
+    while(index<items.length && root===state.root)await processItem(items[index++]);
+  }
+  for(let i=0;i<Math.min(3,items.length);i++)setTimeout(()=>next().catch(console.warn),40);
 }
 async function processItem(item) {
   try {
@@ -1782,10 +1787,16 @@ function backfillMissingData() {
   }, 2500);
 }
 
+let reloadGeneration=0;
 async function reload(keepSelection = false) {
-  if (!state.root) return;
-  state.items = await api.items.list();
-  state.meta = await api.library.meta();
+  const generation=++reloadGeneration, root=state.root;
+  if (!root) return;
+  const items = await api.items.list();
+  if(generation!==reloadGeneration || state.root!==root)return;
+  const meta = await api.library.meta();
+  if(generation!==reloadGeneration || state.root!==root)return;
+  state.items=items;
+  state.meta=meta;
   state.smartFolders = state.meta.smartFolders || [];
   if (!keepSelection) state.selection.clear();
   renderAll();
@@ -1819,6 +1830,17 @@ function bindToolbar() {
     $('#btn-gray').classList.toggle('on');
   };
   $('#btn-dup').onclick = openDupModal;
+  api.onScanWarning(n=>toast('有 '+n+' 项元数据异常，未载入。原文件保持不变'));
+  $('#btn-mobile').onclick = async e=>{
+    const button=e.currentTarget;
+    if(!state.selection.size)return toast('请先选择要带到手机的素材');
+    button.disabled=true;
+    try{
+      const r=await api.previewMobile(state.root,[...state.selection]);
+      if(r)toast('已导出 '+r.count+' 项，其中 '+r.missing+' 项没有可用缩略图');
+    }catch(err){toast(err.message.includes('EEXIST')?'文件已存在，请换一个名称':err.message);}
+    finally{button.disabled=false;}
+  };
   $('#btn-settings').onclick = () => openSettings();
   $('#btn-ai-chip').onclick = async () => {
     state.aiMode = !state.aiMode;
@@ -1846,6 +1868,11 @@ function bindToolbar() {
   };
   // URL 导入弹窗
   $('#url-fetch').onclick = fetchAndShowImages;
+  $('#url-input').oninput=()=>{resetCandidates();$('#url-status').textContent='按回车获取图片';};
+  $('#url-all').onclick=()=>selectUrlCells(()=>true);
+  $('#url-save-all').onclick=()=>{if(!urlBusy){selectUrlCells(()=>true);importSelectedImages();}};
+  $('#url-none').onclick=()=>selectUrlCells(()=>false);
+  $('#url-photos').onclick=()=>selectUrlCells(c=>c.dataset.photo==='1');
   $('#url-cancel').onclick = closeUrlModal;
   $('#url-import').onclick = importSelectedImages;
   $('#url-input').onkeydown = (e) => { if (e.key === 'Enter') fetchAndShowImages(); };
@@ -1903,12 +1930,11 @@ function bindGlobal() {
     if (e.target.id === 'preview') closePreview();
   });
   // 主进程推送的导入（自动导入 / 截图 / 全局快捷收藏 / 扩展收藏）
-  api.onImported((items) => {
-    if (!items || !items.length) return;
-    state.items.push(...items);
-    reload();
-    postProcess(items);
-    toast(`已收入 ${items.length} 个文件`);
+  api.onImported((items,root) => {
+    if(!items?.length || (root && root!==state.root))return;
+    if(root)appendImported(items,root);
+    else {reload();postProcess(items);}
+    toast('已收入 '+items.length+' 个文件');
   });
   // 拖出原文件的结果反馈（原文件丢失时不能静默失败）
   api.onDragOutResult((r) => {
@@ -2058,8 +2084,9 @@ async function openLibrary(root) {
   // 切库 = 上下文失效：旧库的在途 AI 请求一律丢弃，旧结果对新库无意义
   invalidateAiSearch();
   state.aiResults = null;
+  closeUrlModal();
   const meta = await api.library.open(root);
-  state.root = root;
+  state.root = meta.__root || root;
   state.meta = meta;
   $('#library-name').textContent = meta.name || root.split(/[\\/]/).pop().replace(/\.pigeon$/, '');
   $('#welcome').classList.add('hidden');
@@ -2306,114 +2333,173 @@ async function mergeDupGroups() {
 }
 
 // ================= URL 导入 =================
-function openUrlModal(prefillUrl) {
+// Only merge newly written items. Avoid scanning the entire library after each URL.
+function appendImported(items,root) {
+  if(root!==state.root || !items.length)return;
+  const known=new Set(state.items.map(it=>it.id));
+  for(const it of items)if(!known.has(it.id)){known.add(it.id);state.items.push(it);}
+  renderAll();
+  postProcess(items);
+}
+let urlEpoch=0, urlBusy=false, urlSource='', urlRows=[], urlTarget=null;
+function urlBusyState(value){
+  urlBusy=value;
+  $('#url-fetch').disabled=value;
+  $('#url-input').disabled=value;
+  $('#url-deep').disabled=value;
+  $('#url-grid').inert=value;
+  $('#url-cancel').textContent=value?'停止后续任务':'关闭';
+  updateUrlImportBtn();
+}
+function resetCandidates(){
+  urlRows=[];urlSource='';
+  $('#url-grid').replaceChildren();
+  $('#url-tools').hidden=true;
+  updateUrlImportBtn();
+}
+function openUrlModal(prefillUrl){
+  if(urlBusy)return;
   $('#url-modal').classList.remove('hidden');
-  $('#url-grid').innerHTML = '';
-  $('#url-status').textContent = '提示：也可以直接把网页图片拖进窗口，或 Ctrl+V 粘贴链接';
-  $('#url-import').disabled = true;
-  $('#url-import').textContent = '导入所选（0）';
-  if (prefillUrl) {
-    $('#url-input').value = prefillUrl;
-    fetchAndShowImages();
-  } else {
-    setTimeout(() => $('#url-input').focus(), 50);
-  }
+  resetCandidates();
+  $('#url-input').value=prefillUrl||'';
+  $('#url-status').textContent='粘贴网页链接后按回车，或直接粘贴图片地址。';
+  if(prefillUrl)return fetchAndShowImages();
+  $('#url-input').focus();
 }
-function closeUrlModal() { $('#url-modal').classList.add('hidden'); }
-
-let urlCandidates = [];
-async function fetchAndShowImages() {
-  const url = $('#url-input').value.trim();
-  if (!/^https?:\/\//i.test(url)) { $('#url-status').textContent = '请输入 http(s):// 开头的链接'; return; }
-  const status = $('#url-status');
-  status.textContent = '正在打开页面并提取图片（约需几秒）...';
-  $('#url-fetch').disabled = true;
-  try {
-    // 图片直链：直接导入
-    if (/\.(jpe?g|png|gif|webp|avif|bmp|ico|svg|mp4)(\?|$)/i.test(url)) {
-      status.textContent = '识别为图片直链，直接导入...';
-      const r = await api.web.importFromUrl(url, url, currentFolderIds());
-      if (r.ok) {
-        state.items.push(r.item);
-        await reload();
-        postProcess([r.item]);
-        closeUrlModal();
-        toast(`已导入：${r.item.name}`);
-      } else {
-        status.textContent = '该链接返回的是网页，正在提取页面图片...';
+function closeUrlModal(){
+  urlEpoch++;
+  $('#url-modal').classList.add('hidden');
+  urlBusyState(false);
+  resetCandidates();
+}
+function updateUrlImportBtn(){
+  const n=$$('#url-grid .url-cell.sel').length;
+  $('#url-import').textContent='导入所选（'+n+'）';
+  $('#url-import').disabled=urlBusy||!n;
+  for(const id of ['#url-all','#url-none','#url-photos','#url-save-all'])$(id).disabled=urlBusy;
+}
+function selectUrlCells(filter){
+  for(const cell of $$('#url-grid .url-cell')){
+    if(!cell.classList.contains('saved'))cell.classList.toggle('sel',filter(cell));
+  }
+  updateUrlImportBtn();
+}
+function displayCandidates(){
+  const photos=urlRows.filter(r=>r.photo).length;
+  const grid=$('#url-grid');
+  const fragment=document.createDocumentFragment();
+  for(const row of urlRows){
+    const cell=el('div','url-cell');
+    cell.dataset.src=row.src;
+    cell.dataset.photo=row.photo?'1':'0';
+    cell.title=row.label||row.src;
+    cell.tabIndex=0;
+    cell.classList.toggle('sel',urlRows.length<=20 && (!photos||row.photo));
+    const img=el('img');
+    img.loading='lazy';img.decoding='async';
+    img.onerror=()=>{
+      if(img.src!==row.src){img.src=row.src;return;}
+      const label=el('span','dim');label.textContent='预览失败 · 仍可尝试导入';
+      cell.replaceChildren(label);
+    };
+    img.src=row.preview||row.src;
+    cell.appendChild(img);
+    cell.onclick=()=>{
+      if(!urlBusy && !cell.classList.contains('saved'))cell.classList.toggle('sel');
+      updateUrlImportBtn();
+    };
+    cell.onkeydown=e=>{if(e.key===' '||e.key==='Enter'){e.preventDefault();cell.click();}};
+    fragment.appendChild(cell);
+  }
+  grid.replaceChildren(fragment);
+  grid.scrollTop=0;
+  $('#url-tools').hidden=!urlRows.length;
+  $('#url-photos').hidden=!photos;
+  $('#url-photos').textContent='仅选作品（'+photos+'）';
+  return photos;
+}
+async function fetchAndShowImages(){
+  if(urlBusy)return;
+  const url=$('#url-input').value.trim();
+  const status=$('#url-status');
+  if(!/^https?:\/\//i.test(url)){status.textContent='请输入 HTTP 或 HTTPS 链接';return;}
+  const epoch=++urlEpoch, root=state.root;
+  urlTarget={root,folders:currentFolderIds()};
+  resetCandidates();
+  urlBusyState(true);
+  const deep=$('#url-deep').checked;
+  status.textContent=deep?'正在滚动网页，查找懒加载图片…':'正在读取网页…';
+  async function direct(){
+    status.textContent='正在导入直链…';
+    const r=await api.web.importFromUrl(url,url,urlTarget.folders,root);
+    if(!r.ok)return false;
+    appendImported([r.item],root);
+    if(epoch===urlEpoch){closeUrlModal();toast('已导入：'+r.item.name);}
+    return true;
+  }
+  try{
+    const isFile=/\.(jpe?g|png|gif|webp|avif|heic|heif|tiff?|pdf|bmp|ico|svg|mp4)$/i.test(new URL(url).pathname);
+    if(isFile && await direct())return;
+    if(epoch!==urlEpoch)return;
+    const data=await api.web.extractImages(url,deep);
+    if(epoch!==urlEpoch || root!==state.root)return;
+    if(data.direct && !isFile && await direct())return;
+    if(epoch!==urlEpoch)return;
+    urlRows=data.rows||[];
+    urlSource=data.page||url;
+    const photos=displayCandidates();
+    status.textContent=urlRows.length?
+      '找到 '+urlRows.length+' 张'+(photos?'，其中 '+photos+' 张 Pexels 作品':'，点击选择需要的图片')+
+      (urlRows.length===200?' · 已达上限':'')+' · '+(data.title||''):
+      '暂未找到可下载图片。可勾选深度扫描再获取，或在已打开的浏览器中使用采集扩展。';
+  }catch(e){
+    if(epoch===urlEpoch)status.textContent='获取失败：'+e.message;
+  }finally{if(epoch===urlEpoch)urlBusyState(false);}
+}
+async function importSelectedImages(){
+  if(urlBusy||!urlTarget)return;
+  const cells=$$('#url-grid .url-cell.sel');
+  if(!cells.length)return;
+  const epoch=++urlEpoch,{root,folders}=urlTarget,page=urlSource;
+  const status=$('#url-status');
+  urlBusyState(true);
+  let cursor=0,done=0,failed=0,firstError='';
+  const saved=[];
+  async function worker(){
+    while(epoch===urlEpoch && root===state.root && cursor<cells.length){
+      const cell=cells[cursor++];
+      try{
+        const r=await api.web.importFromUrl(cell.dataset.src,page,folders,root);
+        if(!r.ok)throw Error(r.error||'返回了网页');
+        saved.push(r.item);
+        cell.classList.remove('sel','failed');
+        cell.classList.add('saved');
+      }catch(e){
+        firstError ||=e.message;
+        failed++;
+        cell.classList.add('failed');
+        cell.title=e.message;
       }
+      done++;
+      if(epoch===urlEpoch)status.textContent='已处理 '+done+' / '+cells.length+' · 成功 '+saved.length+' · 失败 '+failed;
     }
-    const data = await api.web.extractImages(url);
-    urlCandidates = data.images || [];
-    $('#url-grid').innerHTML = '';
-    for (const src of urlCandidates) {
-      const cell = el('div', 'url-cell sel');
-      cell.dataset.src = src;
-      const img = el('img');
-      img.loading = 'lazy';
-      img.src = src;
-      img.onerror = () => cell.remove();
-      cell.appendChild(img);
-      cell.onclick = () => cell.classList.toggle('sel');
-      $('#url-grid').appendChild(cell);
-    }
-    updateUrlImportBtn();
-    status.textContent = `${data.title ? '「' + data.title + '」 · ' : ''}找到 ${$$('#url-grid .url-cell').length} 张图片，点击取消不需要的`;
-  } catch (e) {
-    status.textContent = '获取失败：' + e.message;
-  } finally {
-    $('#url-fetch').disabled = false;
   }
+  try{
+    status.textContent='正在下载 0 / '+cells.length;
+    await Promise.all(Array.from({length:Math.min(4,cells.length)},worker));
+    appendImported(saved,root);
+    if(epoch!==urlEpoch || root!==state.root)return;
+    if(failed){
+      status.textContent='已导入 '+saved.length+' 张，已保留 '+failed+' 张失败项，点击导入重试。'+firstError;
+    }else{closeUrlModal();toast('已导入 '+saved.length+' 张图片');}
+  }finally{if(epoch===urlEpoch)urlBusyState(false);}
 }
-function updateUrlImportBtn() {
-  const n = $$('#url-grid .url-cell.sel').length;
-  const b = $('#url-import');
-  b.textContent = `导入所选（${n}）`;
-  b.disabled = !n;
+function currentFolderIds(){
+  return state.view.kind==='folder'?[state.view.id]:[];
 }
-async function importSelectedImages() {
-  const sel = $$('#url-grid .url-cell.sel').map(c => c.dataset.src);
-  const pageUrl = $('#url-input').value.trim();
-  const status = $('#url-status');
-  const btn = $('#url-import');
-  btn.disabled = true;
-  const created = [];
-  const failures = [];
-  for (let i = 0; i < sel.length; i++) {
-    status.textContent = `下载中 ${i + 1}/${sel.length}...`;
-    try {
-      const r = await api.web.importFromUrl(sel[i], pageUrl, currentFolderIds());
-      if (r.ok) created.push(r.item);
-      else failures.push('网页地址');
-    } catch (e) { failures.push(String(e.message).slice(0, 60)); }
-  }
-  if (created.length) {
-    state.items.push(...created);
-    await reload();
-    postProcess(created);
-  }
-  closeUrlModal();
-  if (created.length) toast(`已导入 ${created.length}/${sel.length} 张图片` + (failures.length ? `，${failures.length} 张失败` : ''));
-  else toast(`导入失败：${failures[0] || '未知原因'}`);
-}
-function currentFolderIds() {
-  return state.view.kind === 'folder' ? [state.view.id] : [];
-}
-async function urlImportFlow(url) {
-  // 单个 URL：直链直接导入，网页则打开选择器
-  try {
-    if (/\.(jpe?g|png|gif|webp|avif|bmp|ico|svg|mp4)(\?|$)/i.test(url)) {
-      const r = await api.web.importFromUrl(url, url, currentFolderIds());
-      if (r.ok) {
-        state.items.push(r.item);
-        await reload();
-        postProcess([r.item]);
-        toast(`已导入：${r.item.name}`);
-        return;
-      }
-    }
-  } catch (e) { /* 落到选择器 */ }
-  openUrlModal(url);
+async function urlImportFlow(url){
+  if(urlBusy)return;
+  await openUrlModal(url);
 }
 function extractImgFromHtml(html) {
   try {
@@ -2455,13 +2541,12 @@ function openBrowser(url) {
       const entries = [];
       if (params.mediaType === 'image' && params.srcURL) {
         entries.push({ label: '⬇ 保存此图片到 Pigeon', action: async () => {
-          const r = await api.web.importFromUrl(params.srcURL, params.pageURL, currentFolderIds());
-          if (r.ok) {
-            state.items.push(r.item);
-            await reload();
-            postProcess([r.item]);
-            toast(`已导入：${r.item.name}`);
-          } else toast('该地址不是图片');
+          const root=state.root;
+          try{
+            const r=await api.web.importFromUrl(params.srcURL,params.pageURL,currentFolderIds(),root);
+            if(r.ok){appendImported([r.item],root);toast('已导入：'+r.item.name);}
+            else toast('该地址不是图片');
+          }catch(e){toast(e.message);}
         } });
         entries.push({ label: '复制图片链接', action: () => api.clipboard.writeText(params.srcURL) });
         entries.push({ sep: true });
@@ -3186,6 +3271,8 @@ window.__test = {
   },
 };
 
+window.addEventListener('error',()=>api.reportUi('error'));
+window.addEventListener('unhandledrejection',()=>api.reportUi('promise'));
 // ================= 全局错误上报（便于主进程日志排查） =================
 window.addEventListener('error', (e) => console.error('[pigeon]', e.message, e.filename + ':' + e.lineno));
 window.addEventListener('unhandledrejection', (e) => console.error('[pigeon] promise:', e.reason && e.reason.message || e.reason));
@@ -3255,6 +3342,8 @@ function bindShortcutSettings() {
 let updatePoll = null;
 function renderUpdateSettings(container) {
   const options=settingsCache.updates || {};
+  container.insertAdjacentHTML('beforeend','<div class="set-section"><button id="error-log">打开错误日志</button><div class="set-note">仅记录时间、版本、出错阶段和错误码，保存在本机。</div></div>');
+  $('#error-log').onclick=()=>api.openDiagnostics().catch(e=>toast(e.message));
   container.insertAdjacentHTML('beforeend', '<div class="set-section"><div class="set-head"><span class="set-title">软件更新</span></div><label><input type="checkbox" id="update-check-auto" '+(options.checkOnStart?'checked':'')+'>启动时检查正式版</label> <label><input type="checkbox" id="update-download-auto" '+(options.autoDownload?'checked':'')+'>自动下载更新包</label><div class="set-note">来自 Semyon11275/pigeon_tool 的 GitHub Releases。请在当前任务完成后重启安装；保留资料库、设置和模型。</div><div id="update-status" class="set-note"></div><pre id="update-notes" style="white-space:pre-wrap;max-height:160px;overflow:auto"></pre><button id="update-check">检查更新</button> <button id="update-download" disabled>下载更新</button> <button id="update-install" disabled>重启并更新</button></div>');
   const refresh=async()=>{ if(!$('#update-status')) return; try { showUpdateState(await api.updates.status()); } catch(e){$('#update-status').textContent=e.message;} };
   for(const [id,key] of [['update-check-auto','checkOnStart'],['update-download-auto','autoDownload']]) $('#'+id).onchange=e=>saveSettings({updates:{...settingsCache.updates,[key]:e.target.checked}}).catch(e=>toast(e.message));

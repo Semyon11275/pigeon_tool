@@ -1,10 +1,11 @@
 {
   "name": "pigeon",
   "productName": "Pigeon",
-  "version": "0.9.4",
+  "version": "0.10.1",
   "description": "Pigeon — 一个为自己打造的素材收集与管理工具（Eagle 复刻练习）",
   "main": "main.js",
   "scripts": {
+    "test:core": "node scripts/test-core.cjs",
     "start": "electron .",
     "shot": "cross-env PIGEON_SHOT=1 electron .",
     "test:ext": "node scripts/test-extension.js",

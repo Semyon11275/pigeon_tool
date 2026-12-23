@@ -8,6 +8,10 @@ const call = (channel, ...args) => ipcRenderer.invoke(channel, ...args).then(r =
 });
 
 contextBridge.exposeInMainWorld('pigeon', {
+  openDiagnostics:()=>call('diagnostics:open'),
+  reportUi:type=>ipcRenderer.send('diagnostics:ui',type),
+  previewMobile: (root,ids) => call('mobile:preview',root,ids),
+  onScanWarning: fn => ipcRenderer.on('library:warning',(_,n)=>fn(n)),
   getPathForFile: (file) => webUtils.getPathForFile(file),
   getConfig: () => call('config:get'),
   setConfig: (patch) => call('config:set', patch),
@@ -65,8 +69,8 @@ contextBridge.exposeInMainWorld('pigeon', {
     buffer: (name, type, arrayBuffer, folderIds) => call('import:buffer', name, type, arrayBuffer, folderIds),
   },
   web: {
-    extractImages: (url) => call('web:extractImages', url),
-    importFromUrl: (srcUrl, pageUrl, folderIds) => call('net:importFromUrl', srcUrl, pageUrl, folderIds),
+    extractImages: (url,deep) => call('web:extractImages', url,deep),
+    importFromUrl: (srcUrl, pageUrl, folderIds,root) => call('net:importFromUrl', srcUrl, pageUrl, folderIds,root),
   },
   scan: {
     md5All: () => call('scan:md5All'),
@@ -103,7 +107,7 @@ contextBridge.exposeInMainWorld('pigeon', {
     onState: cb => ipcRenderer.on('pigeon:update', (_e,st) => cb(st)),
   },
   appVersion: () => call('app:version'),
-  onImported: (cb) => ipcRenderer.on('pigeon:imported', (_e, items) => cb(items)),
+  onImported: (cb) => ipcRenderer.on('pigeon:imported', (_e, items,root) => cb(items,root)),
   onAiProgress: (cb) => ipcRenderer.on('pigeon:ai-progress', (_e, p) => cb(p)),
   onDragOutResult: (cb) => ipcRenderer.on('pigeon:dragOutResult', (_e, r) => cb(r)),
   ai: {

@@ -41,6 +41,7 @@
   function assetKey(url, node) {
     try {
       const u=new URL(url);
+      if(u.hostname==='images.pexels.com' && /^\/photos\/\d+\//.test(u.pathname))return u.hostname+u.pathname.split('/')[2];
       if (/(^|\.)pinimg\.com$/.test(u.hostname)) return u.hostname+u.pathname.replace(/^\/(originals|\d+x[^/]*)\//,'/asset/');
       if (node && node.tagName === 'IMG') {
         const original=node.getAttribute('data-original') || node.getAttribute('data-src') || node.currentSrc || node.src;
@@ -131,7 +132,31 @@
     return collectImages();
   }
 
+  async function scrollAll(){
+    const before=location.href, x=scrollX,y=scrollY;
+    const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+    let bottom=0;
+    try{
+      window.scrollTo({top:0,behavior:'instant'});
+      for(let step=0;step<60;step++){
+        await pause(260);
+        if(location.href!==before || document.hidden)throw Error('页面已切换，请保持目标标签页可见');
+        collectImages();
+        if(history.size>=LIMIT)break;
+        if(scrollY+innerHeight>=document.documentElement.scrollHeight-2){
+          if(++bottom>=3)break;
+        }else bottom=0;
+        window.scrollBy({top:Math.max(160,Math.floor(innerHeight*0.84)),behavior:'instant'});
+      }
+      return {ok:true,...collectImages()};
+    }finally{
+      if(location.href===before)window.scrollTo({left:x,top:y,behavior:'instant'});
+    }
+  }
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if(msg?.type==='PIGEON_SCROLL_ALL'){
+      scrollAll().then(sendResponse,e=>sendResponse({ok:false,error:e.message}));return true;
+    }
     if (msg && msg.type === 'PIGEON_FETCH_IMAGE') {
       (async () => {
         try {

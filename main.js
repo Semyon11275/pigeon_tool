@@ -5,6 +5,11 @@ const path = require('path');
 const crypto = require('crypto');
 const fs = require('fs-extra');
 const lib = require('./lib/library');
+const diagnostics=require('./lib/diagnostics').createDiagnostics(app);
+ipcMain.on('diagnostics:ui',(event,type)=>{
+  if(win && !win.isDestroyed() && event.sender===win.webContents)
+    diagnostics.record(type==='promise'?'ui.promise':'ui.error');
+});
 const shortcutConfig = require('./lib/shortcuts');
 const readClipboard = () => require('./lib/clipboard').readClipboard(clipboard, nativeImage);
 let activeJobs = 0, updateStopping = false;
@@ -76,6 +81,7 @@ function createWindow() {
       webviewTag: true,
     },
   });
+  win.webContents.on('render-process-gone',()=>diagnostics.record('ui.process'));
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
   win.once('ready-to-show', () => win.show());
   // 任务栏/Alt-Tab 图标（nativeImage 支持 asar 路径）
@@ -305,66 +311,44 @@ async function generatePdfThumbnail(root, item) {
   } catch (e) { console.warn('[pigeon] PDF 缩略图失败:', item && item.name, e.message); }
 }
 
-function withTimeout(promise, ms, label = 'operation') {
-  return Promise.race([
-    promise,
-    new Promise((_, rej) => setTimeout(() => rej(new Error(`${label} 超时（${Math.round(ms / 1000)}s）`)), ms)),
-  ]);
+async function withTimeout(promise,ms,label='操作'){
+  let timer;
+  try{return await Promise.race([promise,new Promise((_,reject)=>{
+    timer=setTimeout(()=>reject(Error(label+'超时（'+Math.round(ms/1000)+' 秒）')),ms);
+  })]);}finally{clearTimeout(timer);}
 }
 
-// 在页面里执行脚本；页面自身跳转会打断执行，带重试
-async function pageEval(wc, script, retries = 3) {
-  let lastErr;
-  for (let i = 0; i < retries; i++) {
-    try { return await wc.executeJavaScript(script); }
-    catch (e) {
-      lastErr = e;
-      await new Promise(r => setTimeout(r, 1500));
-    }
-  }
-  throw lastErr;
-}
-
-async function extractPageImages(url) {
-  const w = new BrowserWindow({
-    show: false, width: 1440, height: 900,
-    webPreferences: { contextIsolation: true, nodeIntegration: false, images: true },
+// A preloaded collector reports DOM candidates without waiting for every ad/video.
+const webMedia = require('./lib/web-media');
+async function extractPageImages(input,deep=false) {
+  const url=webMedia.webUrl(input);
+  const w=new BrowserWindow({
+    show:false,width:1440,height:900,
+    webPreferences:{contextIsolation:true,sandbox:true,nodeIntegration:false,backgroundThrottling:false,
+      preload:path.join(__dirname,'lib/page-collector.js'),additionalArguments:deep?['--pigeon-deep']:[]}
   });
+  const wc=w.webContents;
+  wc.setWindowOpenHandler(()=>({action:'deny'}));
+  wc.setAudioMuted(true);
+  let receive;
   try {
-    try {
-      await withTimeout(w.loadURL(url, { userAgent: BROWSER_UA }), 30000, '打开页面');
-    } catch (e) {
-      // 页面自身的 JS 跳转/重定向会中断 loadURL（ERR_ABORTED），等待新导航完成即可
-      if (!/ERR_ABORTED/i.test(String(e))) throw e;
-    }
-    await withTimeout(new Promise(res => {
-      if (w.webContents.isLoading()) w.webContents.once('did-stop-loading', () => setTimeout(res, 600));
-      else setTimeout(res, 600);
-    }), 15000, '等待页面加载');
-    await new Promise(r => setTimeout(r, 1800));
-    // 分步滚动触发懒加载（微脚本，避免被页面跳转打断）
-    for (let i = 0; i < 6; i++) {
-      await pageEval(w.webContents, `window.scrollBy(0, Math.floor(window.innerHeight * 0.9)); "ok"`).catch(() => {});
-      await new Promise(r => setTimeout(r, 350));
-    }
-    await pageEval(w.webContents, `window.scrollTo(0, 0); "ok"`).catch(() => {});
-    await new Promise(r => setTimeout(r, 500));
-    const data = await withTimeout(pageEval(w.webContents, `
-      (() => {
-        const abs = (u) => { try { return new URL(u, location.href).href; } catch (e) { return null; } };
-        const skip = (u) => !u || /^(data|blob|javascript):/i.test(u) || /\\/svg(\\?|$)/i.test(u) || /\\/(null|undefined)(\\?|$)/i.test(u);
-        const metas = [...document.querySelectorAll('meta[property="og:image"], link[rel="image_src"], meta[name="twitter:image"]')].map(m => abs(m.content || m.href)).filter(Boolean);
-        const imgs = [...document.querySelectorAll('img')]
-          .map(i => i.currentSrc || i.src || i.getAttribute('data-src') || i.getAttribute('data-original'))
-          .map(abs).filter(u => u && !skip(u));
-        const vids = [...document.querySelectorAll('video')].map(v => abs(v.poster)).filter(Boolean);
-        const all = [...new Set([...metas, ...imgs, ...vids])].slice(0, 200);
-        return { title: document.title || '', images: all, count: all.length };
-      })()
-    `, 2), 30000, '提取图片');
-    return data;
+    const result=new Promise((resolve,reject)=>{
+      receive=(event,data)=>{
+        if(event.sender!==wc || event.senderFrame!==wc.mainFrame)return;
+        if(data.pending){reject(Error('网页仍在等待验证，请在浏览器正常打开后使用扩展采集'));return;}
+        const rows=data.rows;
+        resolve({title:data.title,page:data.page,rows,direct:data.direct,images:rows.map(r=>r.src),count:rows.length});
+      };
+      ipcMain.on('page:found',receive);
+      wc.on('did-fail-load',(_event,code,why,address,main)=>{
+        if(main&&code!==-3)reject(Error(why+'，可尝试在浏览器打开网页后通过扩展收藏'));
+      });
+      w.loadURL(url,{userAgent:BROWSER_UA}).catch(e=>{if(!String(e).includes('ERR_ABORTED'))reject(e);});
+    });
+    return await withTimeout(result,20000,'获取网页');
   } finally {
-    try { w.destroy(); } catch (e) {}
+    ipcMain.removeListener('page:found',receive);
+    if(!w.isDestroyed())w.destroy();
   }
 }
 
@@ -425,44 +409,24 @@ async function importItemFromBuffer(root, { buffer, name, type, folderIds }) {
 }
 
 // rootOverride：显式指定目标库（批量收藏整批绑定同一库时使用）；默认当前库
-async function importFromUrl(srcUrl, pageUrl, folderIds, rootOverride) {
-  const root = rootOverride || currentLibraryRoot();
-  if (!root) throw new Error('未打开资料库');
-  let resp = await net_fetch2(srcUrl, pageUrl);
-  // 部分图床带 Referer 反而 403，去掉重试一次
-  if (resp.status === 403 || resp.status === 401) {
-    resp = await net_fetch2(srcUrl, null);
-  }
-  if (!resp.ok) {
-    throw new Error(`下载失败 HTTP ${resp.status}：${srcUrl.slice(0, 80)}`);
-  }
-  const type = (resp.headers.get('content-type') || '').split(';')[0].toLowerCase();
-  if (type.includes('text/html')) {
-    return { ok: false, html: true, url: srcUrl };
-  }
-  const buf = Buffer.from(await withTimeout(resp.arrayBuffer(), 60000, '下载数据'));
-  if (!buf.length) throw new Error('下载内容为空');
-  const guess = guessNameExtFromUrl(srcUrl);
-  const ext = guess.ext && guess.ext.length <= 5 ? guess.ext : (EXT_BY_MIME[type] || 'jpg');
-  let name = guess.name || '网络图片';
-  const item = await lib.createItemFromBuffer(root, {
-    buffer: buf, name, ext,
-    url: pageUrl || srcUrl,
-    srcUrl: srcUrl,
-    folderIds: folderIds || [],
+async function importFromUrl(srcUrl,pageUrl,folderIds,rootOverride) {
+  const root=rootOverride||currentLibraryRoot();
+  if(!root)throw Error('未打开资料库');
+  return webMedia.schedule(async()=>{
+    const media=await webMedia.download(srcUrl,pageUrl,(url,referrer,signal)=>{
+      const opts={session:win.webContents.session,headers:{'User-Agent':BROWSER_UA},signal};
+      if(referrer)opts.referrer=referrer;
+      return require('electron').net.fetch(url,opts);
+    });
+    if(media.html)return {ok:false,html:true,error:'链接返回网页，请检查访问权限或改用浏览器扩展'};
+    const {buffer,ext}=media;
+    const name=webMedia.cleanName(guessNameExtFromUrl(srcUrl).name);
+    const item=await lib.createItemFromBuffer(root,{buffer,name,ext,url:pageUrl||srcUrl,srcUrl,folderIds:folderIds||[]});
+    if(ext==='tif')await generateTiffThumbnail(root,item);
+    if(ext==='pdf' && currentLibraryRoot()===root)await generatePdfThumbnail(root,item);
+    await aiTagNewItems([item],root);
+    return {ok:true,item};
   });
-  if (['tif', 'tiff'].includes(item.ext)) await generateTiffThumbnail(root, item);
-  if (item.ext === 'pdf') await generatePdfThumbnail(root, item);
-  await aiTagNewItems([item], root);
-  return { ok: true, item };
-}
-
-function net_fetch2(url, referrer) {
-  const { net } = require('electron');
-  // 注意：Referer 必须用 referrer 选项，塞进 headers 会被 Chromium 拦截（ERR_BLOCKED_BY_CLIENT）
-  const opts = { headers: { 'User-Agent': BROWSER_UA }, session: win.webContents.session };
-  if (referrer) opts.referrer = referrer;
-  return withTimeout(net.fetch(url, opts), 45000, '请求资源');
 }
 
 // ---------- 浏览器扩展本机接收服务（P0-01） ----------
@@ -475,6 +439,8 @@ let bridgePort = null;     // 实际监听端口
 // 一次收藏任务的注册表：弹窗一次「收藏」可能拆成多个 ≤60 张的子批（跨多个 HTTP 请求），
 // taskId 由服务端签发并绑定任务开始时的资料库；子批次即使中途切库也写同一个库。
 // 客户端只能携带服务端签发的 16 位十六进制 id，不能指定任意磁盘路径。
+const bridgePending=new Map();
+let sourceEpoch=0, lastSourceTask=null;
 const bridgeTasks = new Map(); // taskId → { root, at }
 const BRIDGE_TASK_TTL = 30 * 60e3;
 let bridgeNow = () => Date.now(); // 可控时钟：funcTest 用（快进验证过期，不必实际等待）
@@ -538,43 +504,54 @@ async function startBridge() {
       let tid = task ? taskId : crypto.randomBytes(8).toString('hex').toUpperCase();
       pruneBridgeTasks();
       if (!task) bridgeTasks.set(tid, { root, at: bridgeNow() });
-      // 重试去重：库内已有相同 srcUrl 的素材时跳过，避免重复导入已成功项
-      const existing = new Set(
-        (await lib.scanItems(root)).filter(i => !i.isDeleted && i.srcUrl).map(i => i.srcUrl));
-      const folderIds = folderId ? [folderId] : [];
-      const created = [];
-      const results = [];
-      for (const e of items) {
-        if (existing.has(e.srcUrl)) {
-          results.push({ srcUrl: e.srcUrl, ok: true, skipped: true, reason: '资料库已存在，已跳过' });
-          continue;
-        }
-        try {
-          const r = e.data ? { ok: true, item: await lib.createItemFromBuffer(root, {
-            buffer: Buffer.from(e.data,'base64'), ext: EXT_BY_MIME[e.mime] || e.mime.split('/')[1].replace('svg+xml','svg'),
-            name: e.name || '网页图片', url: e.pageUrl || '', srcUrl: e.srcUrl, folderIds,
-          }) } : await importFromUrl(e.srcUrl, e.pageUrl || '', folderIds, root);
-          if (r && r.ok) {
-            const it = r.item;
-            if (tags && tags.length) {
-              // 锁内与最新标签合并（下载期间的状态不再整对象回写）
-              await lib.mergeIntoItem(root, it.id, (fresh) => {
-                fresh.tags = [...new Set([...(fresh.tags || []), ...tags])];
-              });
-            }
-            existing.add(e.srcUrl);
-            created.push(it);
-            results.push({ srcUrl: e.srcUrl, ok: true, item: { id: it.id, name: it.name } });
-          } else {
-            results.push({ srcUrl: e.srcUrl, ok: false, error: '该地址返回的不是图片（HTML 页面）' });
-          }
-        } catch (err) {
-          results.push({ srcUrl: e.srcUrl, ok: false, error: String((err && err.message) || err).slice(0, 160) });
-        }
+      // A browser byte task may call /save once per image. Index the target once per task.
+      const slot=bridgeTasks.get(tid);
+      if(lastSourceTask && slot!==lastSourceTask)lastSourceTask.sources=null;
+      lastSourceTask=slot;
+      if(!slot.sources || slot.epoch!==sourceEpoch){
+        slot.epoch=sourceEpoch;
+        slot.sources=require('./lib/core-client').scan(root).then(({items})=>
+          new Set(items.filter(i=>!i.isDeleted && i.srcUrl).map(i=>i.srcUrl)));
       }
+      let existing;
+      try{existing=await slot.sources;}catch(e){slot.sources=null;throw e;}
+      const folderIds=folderId?[folderId]:[];
+      const created=[];
+      const results=await webMedia.mapBatch(items,async e=>{
+        if(existing.has(e.srcUrl))return {ok:true,skipped:true,reason:'资料库已存在，已跳过'};
+        const key=JSON.stringify([root,e.srcUrl]);
+        if(bridgePending.has(key)){
+          const prior=await bridgePending.get(key);
+          return prior.ok?{ok:true,skipped:true,reason:'本次收藏已保存'}:prior;
+        }
+        const job=(async()=>{
+          let r;
+          if(e.data){
+            const buffer=Buffer.from(e.data,'base64');
+            const ext=webMedia.detect(buffer);
+            if(['html','pdf','mp4'].includes(ext))throw Error('浏览器返回的内容不是图片');
+            r={ok:true,item:await lib.createItemFromBuffer(root,{
+              buffer,ext,name:webMedia.cleanName(e.name||'网页图片'),url:e.pageUrl||'',srcUrl:e.srcUrl,folderIds})};
+          }else r=await importFromUrl(e.srcUrl,e.pageUrl||'',folderIds,root);
+          if(!r.ok)return r;
+          const it=r.item;
+          if(tags?.length){
+            await lib.mergeIntoItem(root,it.id,fresh=>{
+              fresh.tags=[...new Set([...(fresh.tags||[]),...tags])];
+              it.tags=fresh.tags;
+            });
+          }
+          existing.add(e.srcUrl);
+          created.push(it);
+          return {ok:true,item:{id:it.id,name:it.name}};
+        })();
+        bridgePending.set(key,job);
+        try{return await job;}finally{bridgePending.delete(key);}
+      });
+      results.forEach((r,i)=>{r.srcUrl=items[i].srcUrl;if(!r.ok)diagnostics.record('extension.save',r.error);});
       // 只在用户仍停留在任务目标库时通知渲染端补缩略图，避免把 A 库条目推进 B 库界面
       if (created.length && win && !win.isDestroyed() && currentLibraryRoot() === root) {
-        win.webContents.send('pigeon:imported', created);
+        win.webContents.send('pigeon:imported', enrichItems(created),root);
       }
       return { results, taskId: tid, library: libraryNameOf(root) };
     }),
@@ -661,6 +638,28 @@ const MIME = {
 let currentLibraryRoot = () => null;
 const itemsPyCache = new Map(); // 文件名 → 拼音索引（进程级缓存，大库重复 reload 免重算）
 
+function enrichItems(items){
+    // 拼音索引（全拼 + 首字母）供搜索用；缓存进程级复用（大库每次 reload 免重算）
+    let Pinyin = null;
+    try { Pinyin = require('tiny-pinyin'); } catch (e) {}
+    for (const it of items) {
+      if (!Pinyin) break;
+      const key = it.name;
+      if (itemsPyCache.has(key)) { it._py = itemsPyCache.get(key); continue; }
+      let py = null;
+      try {
+        if (Pinyin.isSupported() && /\p{Script=Han}/u.test(key)) {
+          py = {
+            full: Pinyin.getFullChars(key).toLowerCase(),
+            head: Pinyin.getCamelChars(key).toLowerCase(),
+          };
+        }
+      } catch (e) {}
+      itemsPyCache.set(key, py);
+      it._py = py;
+    }
+    return items;
+}
 // ---------- 拖出原文件（Alt+拖动 → 资源管理器 / 外部应用） ----------
 const DRAG_OUT_MAX = 2000; // 单次拖出上限：超过整批拒绝并明确提示，不静默截断
 // 解析素材 id → 库内原文件绝对路径；丢失的文件计入 missing（供提示与测试断言复用）。
@@ -693,7 +692,7 @@ function handle(channel, fn) {
   ipcMain.handle(channel, async (event, ...args) => {
     const task = channel.startsWith('updates:') ? fn : trackedJob(fn);
     try { return { ok: true, data: await task(...args) }; }
-    catch (e) { return { ok: false, error: String(e && e.message || e) }; }
+    catch (e) { diagnostics.record(channel,e);return { ok: false, error: String(e && e.message || e) }; }
   });
 }
 
@@ -823,30 +822,28 @@ function registerIpc() {
     return lib.openLibrary(root);
   });
 
+  const core = require('./lib/core-client');
+  handle('mobile:preview', async (expectedRoot,ids) => {
+    const root = currentLibraryRoot();
+    if (!root || root !== expectedRoot) throw new Error('资料库已切换');
+    const pack = await core.preview(root,ids,nativeImage);
+    if (currentLibraryRoot() !== root) throw new Error('资料库已切换');
+    const result = await dialog.showSaveDialog(win, {
+      title:'导出所选素材的名称、标签、标识与缩略图', defaultPath:'Pigeon-preview.json',
+      filters:[{name:'Pigeon 手机预览包',extensions:['json']}]
+    });
+    if(result.canceled) return null;
+    if(currentLibraryRoot() !== root) throw new Error('资料库已切换');
+    await fs.writeFile(result.filePath,pack.bytes,{flag:'wx'});
+    return {count:pack.count,missing:pack.missing};
+  });
   handle('items:list', async () => {
     const root = currentLibraryRoot();
     if (!root) throw new Error('未打开资料库');
-    const items = await lib.scanItems(root);
-    // 拼音索引（全拼 + 首字母）供搜索用；缓存进程级复用（大库每次 reload 免重算）
-    let Pinyin = null;
-    try { Pinyin = require('tiny-pinyin'); } catch (e) {}
-    for (const it of items) {
-      if (!Pinyin) break;
-      const key = it.name;
-      if (itemsPyCache.has(key)) { it._py = itemsPyCache.get(key); continue; }
-      let py = null;
-      try {
-        if (Pinyin.isSupported() && /\p{Script=Han}/u.test(key)) {
-          py = {
-            full: Pinyin.getFullChars(key).toLowerCase(),
-            head: Pinyin.getCamelChars(key).toLowerCase(),
-          };
-        }
-      } catch (e) {}
-      itemsPyCache.set(key, py);
-      it._py = py;
-    }
-    return items;
+    const {items,warnings} = await core.scan(root);
+    if(root !== currentLibraryRoot()) throw new Error('资料库已切换');
+    if(warnings.length && win && !win.isDestroyed())win.webContents.send('library:warning',warnings.length);
+    return enrichItems(items);
   });
   handle('item:update', (id, patch, rootOverride) => {
     // rootOverride：批量/撤销等长操作显式绑定目标库（中途切库不改写入目标）；默认当前库
@@ -860,12 +857,13 @@ function registerIpc() {
   });
   handle('item:trash', (ids, deleted) => {
     const root = currentLibraryRoot();
-    return lib.trashItems(root, ids, deleted !== false);
+    return lib.trashItems(root, ids, deleted !== false).finally(()=>{sourceEpoch++;});
   });
   handle('item:deletePermanent', async (ids) => {
     const root = currentLibraryRoot();
     for (const id of ids) {
       await fs.remove(lib.itemDir(root, id));
+      sourceEpoch++;
     }
   });
 
@@ -1003,8 +1001,21 @@ function registerIpc() {
   });
 
   // ---- 网络收集 ----
-  handle('web:extractImages', (url) => extractPageImages(url));
-  handle('net:importFromUrl', (srcUrl, pageUrl, folderIds) => importFromUrl(srcUrl, pageUrl, folderIds));
+  handle('diagnostics:open',async()=>{
+    const error=await shell.openPath(await diagnostics.folder());
+    if(error)throw Error('无法打开日志文件夹');
+  });
+  handle('web:extractImages', (url,deep) => extractPageImages(url,!!deep));
+  handle('net:importFromUrl', async (srcUrl,pageUrl,folderIds,expectedRoot) => {
+    const root=currentLibraryRoot();
+    if(expectedRoot && root!==expectedRoot)throw Error('已切换资料库，请重新选择');
+    const result=await importFromUrl(srcUrl,pageUrl,folderIds,root);
+    if(result.ok){enrichItems([result.item]);sourceEpoch++;}
+    else diagnostics.record('web.response',result.error);
+    return result;
+  });
+
+
 
   // ---- 导出 ----
   handle('item:exportTo', async (ids) => {
@@ -1810,9 +1821,13 @@ async function funcTest() {
       window.pigeon.library.create('首启建库测试').then(r => ({ root: r.root, name: r.meta.name }))
     `);
     results.firstRunCreate = !!cr.root && fs.existsSync(path.join(cr.root, 'metadata.json'));
+    // Restore the active fixture through production IPC before removing the temporary library.
+    await win.webContents.executeJavaScript(`openLibrary(${JSON.stringify(root)})`);
+    results.firstRunCreate = results.firstRunCreate && currentLibraryRoot()===root;
     await fs.remove(cr.root);
   } else {
     results.firstRunCreate = 'skipped (dev)';
+    await win.webContents.executeJavaScript(`openLibrary(${JSON.stringify(root)})`);
   }
 
   // P0-01：扩展接收服务端到端（离线：本地静态 PNG 服务 + 真实 HTTP 调用）
@@ -2430,6 +2445,7 @@ async function funcTest() {
     'bridgeNoToken', 'bridgeBadOrigin', 'bridgePing', 'bridgeFolders', 'bridgeSave', 'bridgeDupSkip', 'bridgeFailVisible',
     'bridgeFolderGuard', 'bridgeSwitchLib', 'bridgeBatchLimit', 'bridgeBatch60', 'bridgeThumbAfterImport',
     'bridgeTaskAcrossSwitch', 'bridgeTaskForgedId', 'bridgeTaskExpired'];
+  if(isPortable) ASSERT_KEYS.push('firstRunCreate');
   const failed = ASSERT_KEYS.filter(k => results[k] !== true);
   console.log('[pigeon] FUNC_TEST ' + JSON.stringify(results));
   console.log('[pigeon] FUNC_TEST_SUMMARY ' + (failed.length ? 'FAIL ' + failed.join(',') : 'PASS'));
