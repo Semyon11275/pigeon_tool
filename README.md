@@ -25,7 +25,7 @@ Pigeon/
     └── models/           # 可选 AI 模型
 ```
 
-## 这版能做什么
+## 能做什么
 
 - 导入本地文件、剪贴板图片和网页图片，按文件夹、标签、评分整理。
 - 瀑布流、网格和列表浏览；关键词、拼音和条件筛选；智能文件夹。
@@ -62,9 +62,3 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-update.ps1 -
 构建输出必须是新目录。发行包不带个人资料库、配置、缓存和模型。Electron 固定为 44.9.0，构建会写入鸽子图标和应用版本。
 
 运行 `npm run test:ext`、`npm run test:capture`、`npm run test:concurrency` 可执行相应回归。`test:features`、`test:setup` 和 `test:github` 需先设置 `PIGEON_TEST_TMP` 为独立临时目录；`test:github` 会联网下载公开包作校验，但不会安装它。
-
-## 还在完善的地方
-
-浏览器扩展尚未上架商店；HEIC 等部分格式使用占位预览。不同网站登录状态、系统拖放目标和 DPI 下仍需继续积累反馈。更新器支持文件替换失败回滚，尚未实现“新版启动异常自动退回旧版”。
-
-本次依赖审计为0 项告警，但这不代表软件不存在安全问题。发现问题欢迎提交 Issue，附上复现步骤即可，别把自己的素材和配置上传了。
